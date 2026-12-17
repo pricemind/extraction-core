@@ -5,7 +5,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from urllib.parse import urljoin, quote, urlparse, urlunparse, unquote
 from itertools import chain
 from abc import ABC, abstractmethod
-from typing import Callable, List, Union, Optional
+from typing import Callable, List, NamedTuple, Tuple, Union, Optional
 
 # RFC 3986 path-safe characters that should not be percent-encoded
 # unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~"
@@ -30,6 +30,44 @@ from pricemind_extraction.selector import (
     StockStatusQuery,
     UrlQuery,
 )
+
+
+# How a stock value was found (StockResult.via).
+STOCK_VIA_TEXT = 'text'  # the text on the page matched in_stock / out_of_stock
+STOCK_VIA_SCHEMA_ORG = 'schema_org'  # same, and the text is a schema.org ItemAvailability value
+STOCK_VIA_BUY_BUTTON = 'buy_button'  # no text matched, the buy button decided
+STOCK_VIA_DEFAULT = 'default'  # nothing on the page decided: the configured or built-in default
+
+# A selector may point at a whole block (or the page body); keep what is needed to recognise a wording.
+STOCK_TEXT_MAX_LENGTH = 500
+
+_SCHEMA_ORG_AVAILABILITY = re.compile(
+    r'(?:https?://(?:www\.)?schema\.org/)?'
+    r'(?:BackOrder|Discontinued|InStock|InStoreOnly|LimitedAvailability|MadeToOrder|OnlineOnly|OutOfStock|PreOrder|'
+    r'PreSale|Reserved|SoldOut)',
+    re.IGNORECASE)
+_CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f]')
+
+
+class StockResult(NamedTuple):
+    """
+    status: 0 out of stock, 1 in stock, 2 unknown.
+    text: what the page says about stock, None when the selector found nothing. It is also set when it matched neither
+          list; then ``via`` names what decided the status instead.
+    via: one of the STOCK_VIA_* values.
+    """
+    status: int
+    text: Optional[str]
+    via: str
+
+
+def clean_stock_text(text: Optional[str]) -> Optional[str]:
+    """One line, capped, storable in PostgreSQL (no control characters, no lone surrogates). extract_str has already
+    dropped the tags. None when nothing is left."""
+    if not text:
+        return None
+    text = _CONTROL_CHARS.sub(' ', text).encode('utf-8', 'ignore').decode('utf-8')
+    return ' '.join(text.split())[:STOCK_TEXT_MAX_LENGTH].strip() or None
 
 
 class IExtractor(ABC):
@@ -337,34 +375,55 @@ class DefaultExtractor(IExtractor):
         return sp
 
     def extract_stock_status(self, stock_status_query: Optional[StockStatusQuery]) -> int:
+        return self.extract_stock(stock_status_query).status
+
+    def extract_stock(self, stock_status_query: Optional[StockStatusQuery]) -> StockResult:
+        """The stock status together with the text it was read from and how it was found."""
         if not stock_status_query:
-            return 2
+            return StockResult(2, None, STOCK_VIA_DEFAULT)
 
         try:
             buy_button = self.extract_str(stock_status_query['buy_button'])
         except KeyError:
             buy_button = None
 
+        initial_via = STOCK_VIA_DEFAULT
         if buy_button:
             initial_status = 1
+            initial_via = STOCK_VIA_BUY_BUTTON
         elif 'buy_button' in stock_status_query:
             initial_status = 0
+            initial_via = STOCK_VIA_BUY_BUTTON
         else:
             initial_status = 2
 
         if 'default' in stock_status_query:
             if isinstance(stock_status_query['default'], str) and stock_status_query['default'].isnumeric():
                 initial_status = int(stock_status_query['default'])
+                initial_via = STOCK_VIA_DEFAULT
             elif isinstance(stock_status_query['default'], int):
                 initial_status = stock_status_query['default']
+                initial_via = STOCK_VIA_DEFAULT
 
         if 'query' not in stock_status_query:
             stock_status_query = None
         try:
-            return self._extract_status_from_query(stock_status_query, 'in_stock', 'out_of_stock', initial_status)
+            status, raw_text, matched = self._match_status_from_query(
+                stock_status_query, 'in_stock', 'out_of_stock', initial_status)
         except Exception:
             self.logger.error('Failed to extract stock status as of exception', exc_info=True)
-            return initial_status
+            return StockResult(initial_status, None, initial_via)
+
+        text = clean_stock_text(raw_text)
+        if not matched:
+            via = initial_via
+        elif raw_text is None:
+            via = STOCK_VIA_DEFAULT  # the configured default was looked up in the lists, not the page
+        elif text and _SCHEMA_ORG_AVAILABILITY.fullmatch(text):
+            via = STOCK_VIA_SCHEMA_ORG
+        else:
+            via = STOCK_VIA_TEXT
+        return StockResult(status, text, via)
 
     def extract_status(self, stock_status_query: StatusQuery) -> int:
         return self._extract_status_from_query(stock_status_query, 'enabled', 'disabled', 1)
@@ -373,8 +432,17 @@ class DefaultExtractor(IExtractor):
 
     def _extract_status_from_query(self, query: Optional[dict], positive_key: str, negative_key: str,
                                    initial_status: int) -> int:
+        return self._match_status_from_query(query, positive_key, negative_key, initial_status)[0]
+
+    def _match_status_from_query(self, query: Optional[dict], positive_key: str, negative_key: str,
+                                 initial_status: int) -> Tuple[int, Optional[str], bool]:
+        """
+        :return: the status, the text the selector found on the page (None when it found nothing and the configured
+                 default was used), and whether a positive / negative value matched
+        """
         # Initialize the status with the given initial status
         status = initial_status
+        page_text = None
 
         # Proceed only if the query is not None
         if query:
@@ -400,6 +468,8 @@ class DefaultExtractor(IExtractor):
                     # Set the missing flag if no stock status string is found
             if not stock_status_str:
                 missing_stock_status_element = True
+            elif not self._is_selector_default(selector_query, stock_status_str):
+                page_text = stock_status_str
 
             # If stock status string is missing but default is provided, use the default
             if missing_stock_status_element and 'default' in query:
@@ -434,13 +504,19 @@ class DefaultExtractor(IExtractor):
 
             # Check for positive conditions
             if positive_key in query and check_status(query[positive_key]):
-                return 1
+                return 1, page_text, True
 
             # Check for negative conditions
             if negative_key in query and check_status(query[negative_key]):
-                return 0
+                return 0, page_text, True
 
-        return status
+        return status, page_text, False
+
+    def _is_selector_default(self, query: dict, value: str) -> bool:
+        """Whether extract_str returned the selector's own ``default`` because nothing on the page matched it."""
+        if 'default' not in query or value.lower() != strip(str(query['default'])).lower():
+            return False
+        return 'query' not in query or not self.get_selector(query).select(query).getall()
 
     def _extract(self,
                  selectors: Union[
