@@ -1,3 +1,3 @@
-from pricemind_extraction.extractors.default import DefaultExtractor, IExtractor, strip
+from pricemind_extraction.extractors.default import DefaultExtractor, IExtractor, StockResult, strip
 
-__all__ = ["DefaultExtractor", "IExtractor", "strip"]
+__all__ = ["DefaultExtractor", "IExtractor", "StockResult", "strip"]
