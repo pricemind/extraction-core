@@ -409,7 +409,7 @@ class DefaultExtractor(IExtractor):
             stock_status_query = None
         try:
             status, raw_text, matched = self._match_status_from_query(
-                stock_status_query, 'in_stock', 'out_of_stock', initial_status)
+                stock_status_query, 'in_stock', 'out_of_stock', initial_status, longer_phrase_wins=True)
         except Exception:
             self.logger.error('Failed to extract stock status as of exception', exc_info=True)
             return StockResult(initial_status, None, initial_via)
@@ -435,8 +435,11 @@ class DefaultExtractor(IExtractor):
         return self._match_status_from_query(query, positive_key, negative_key, initial_status)[0]
 
     def _match_status_from_query(self, query: Optional[dict], positive_key: str, negative_key: str,
-                                 initial_status: int) -> Tuple[int, Optional[str], bool]:
+                                 initial_status: int, longer_phrase_wins: bool = False) -> Tuple[int, Optional[str], bool]:
         """
+        :param longer_phrase_wins: a positive phrase found only inside a longer negative phrase does not count, so
+                 in_stock "Наличен" does not beat out_of_stock "Не е наличен" on the text "Не е наличен". Without it
+                 the positive list always wins when both lists match.
         :return: the status, the text the selector found on the page (None when it found nothing and the configured
                  default was used), and whether a positive / negative value matched
         """
@@ -504,7 +507,9 @@ class DefaultExtractor(IExtractor):
 
             # Check for positive conditions
             if positive_key in query and check_status(query[positive_key]):
-                return 1, page_text, True
+                if not (longer_phrase_wins and negative_key in query and _only_inside_longer_phrases(
+                        stock_status_str, query[positive_key], query[negative_key], check_status)):
+                    return 1, page_text, True
 
             # Check for negative conditions
             if negative_key in query and check_status(query[negative_key]):
@@ -726,6 +731,46 @@ class DefaultExtractor(IExtractor):
 
     def clean(self):
         self._js_selectors = {}
+
+
+def _only_inside_longer_phrases(text: str, positives, negatives, matches: Callable[[list], bool]) -> bool:
+    """Whether every positive phrase found in ``text`` sits inside a longer negative phrase found there.
+
+    "Не е в наличност" holds "В наличност" and "Indisponibil" holds "disponibil": when the shop lists both, the longer
+    phrase is what the page says. A positive phrase that occurs anywhere on its own still wins, as before. Only string
+    phrases are looked at; a positive bool or number that matches always wins, and so does an empty phrase.
+    """
+    positives = positives if isinstance(positives, list) else [positives]
+    negatives = negatives if isinstance(negatives, list) else [negatives]
+    lowered = text.lower()
+
+    negative_spans = []
+    for phrase in negatives:
+        if isinstance(phrase, str) and phrase:
+            phrase = phrase.lower()
+            negative_spans.extend((start, start + len(phrase)) for start in _occurrences(lowered, phrase))
+
+    for phrase in positives:
+        if not isinstance(phrase, str):
+            if matches([phrase]):
+                return False
+            continue
+        if not phrase:
+            return False
+        phrase = phrase.lower()
+        length = len(phrase)
+        for start in _occurrences(lowered, phrase):
+            end = start + length
+            if not any(s <= start and end <= e and e - s > length for s, e in negative_spans):
+                return False
+    return True
+
+
+def _occurrences(text: str, phrase: str):
+    start = text.find(phrase)
+    while start != -1:
+        yield start
+        start = text.find(phrase, start + 1)
 
 
 _MACHINE_NUMBER = re.compile(r'^\s*-?\d+(?:\.\d+)?\s*$')
