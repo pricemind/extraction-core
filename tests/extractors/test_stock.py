@@ -86,3 +86,53 @@ def test_clean_stock_text_is_storable():
 def test_several_texts_or_a_missing_element_keep_the_initial_status(mocker):
     assert extract(mocker, stock('На склад') + stock('Изчерпан'), {**TEXT, **LISTS}) == (2, None, 'default')
     assert extract(mocker, '', {**TEXT, **LISTS}) == (2, None, 'default')
+
+
+# Shop setups as they were on 2026-12-22 (amygdala.domain_configs, name `transformers`) and the texts their pages show.
+BGHLAPETA = {'in_stock': ['Наличен'], 'out_of_stock': ['Не е наличен', 'Изчерпан'], 'default': 2}
+DJI = {'in_stock': ['https://schema.org/InStock', 'http://schema.org/InStock', 'InStock', 'В наличност', 'Наличен'],
+       'out_of_stock': ['https://schema.org/OutOfStock', 'http://schema.org/OutOfStock', 'OutOfStock', 'Не е наличен',
+                        'Изчерпан', 'Очаква се']}
+SPRINGFARMA = {'in_stock': ['în stoc', 'in stoc', 'disponibil', 'disponibil online'],
+               'out_of_stock': ['stoc epuizat', 'indisponibil', 'nu este în stoc',
+                                'Acest produs nu mai face parte din oferta noastră'], 'default': 2}
+PROFIMASHINI = {'in_stock': ['В наличност', 'При запитване'], 'out_of_stock': 'Няма наличност', 'default': 2}
+PROFI_BG = {'in_stock': 'Добави в', 'out_of_stock': '', 'default': 2}
+
+
+@pytest.mark.parametrize('text, lists, expected', [
+    # a positive phrase found only inside a longer negative phrase does not count (PRI-1585)
+    ('Не е наличен', BGHLAPETA, 0),
+    ('Продуктът не е наличен', DJI, 0),
+    ('Indisponibil', SPRINGFARMA, 0),
+    ('Не е в наличност', {'in_stock': ['В наличност'], 'out_of_stock': ['Не е в наличност']}, 0),
+    ('Наличност: Не е в наличност', {**PROFIMASHINI, 'out_of_stock': ['Няма наличност', 'Не е в наличност']}, 0),
+    # the positive phrase on its own is still in stock
+    ('Наличен', BGHLAPETA, 1),
+    ('В наличност', DJI, 1),
+    ('în stoc', SPRINGFARMA, 1),
+    ('Disponibil online', SPRINGFARMA, 1),
+    ('Наличност: В наличност', {**PROFIMASHINI, 'out_of_stock': ['Няма наличност', 'Не е в наличност']}, 1),
+    # ... also when the same text holds the negative phrase elsewhere: today's order decides
+    ('Не е наличен онлайн, наличен в магазина', BGHLAPETA, 1),
+    # a negative phrase inside a longer positive phrase: the positive one wins, as before
+    ('Не е изчерпан', {'in_stock': ['Не е изчерпан'], 'out_of_stock': ['Изчерпан']}, 1),
+    # the shop's lists do not hold the negative phrase: nothing changes, the setup must be fixed
+    ('Наличност: Не е в наличност', PROFIMASHINI, 1),
+    ('Няма достатъчно продукти в наличност', {'in_stock': 'В наличност', 'out_of_stock': 'OutOfStock'}, 1),
+    # an empty negative phrase is in no text's way (profi.bg)
+    ('Добави в количката', PROFI_BG, 1),
+])
+def test_longer_phrase_wins(mocker, text, lists, expected):
+    assert extract(mocker, stock(text), {**TEXT, **lists}).status == expected
+
+
+def test_a_matching_positive_value_that_is_not_text_always_wins(mocker):
+    js = {'js': {'type': 'css', 'query': 'script::text'}, 'type': 'js', 'query': 'offer.available',
+          'in_stock': [True, 'rue'], 'out_of_stock': ['true']}
+    assert extract(mocker, '<script>{"offer": {"available": true}}</script>', js).status == 1
+
+
+def test_enabled_disabled_keeps_the_positive_list_first(mocker):
+    extractor = DefaultExtractor(Selector(f'<html><body>{stock("Не е наличен")}</body></html>'), mocker.MagicMock())
+    assert extractor.extract_status({**TEXT, 'enabled': ['Наличен'], 'disabled': ['Не е наличен']}) == 1
